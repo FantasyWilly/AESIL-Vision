@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<launch>
+
+    <!-- 影像來源與輸出模式 -->
+    <arg name="source" default="v4l2" description="v4l2, rtsp, udp, shm, pi_mipi"/>
+    <arg name="mode" default="streaming" description="streaming or tee"/>
+
+    <!-- YAML 設定檔 -->
+    <arg name="source_config" default="$(find-pkg-share vision_pkg)/config/source.yaml"/>
+    <arg name="mode_config" default="$(find-pkg-share vision_pkg)/config/mode.yaml"/>
+
+    <!-- ROS2 Logger 輸出格式 -->
+    <set_env name="RCUTILS_CONSOLE_OUTPUT_FORMAT" value="[{severity}] [{name}]: {message}"/>
+
+    <!-- 啟動 Vision Node -->
+    <node pkg="vision_pkg" exec="vision_node" name="vision_node" output="screen">
+
+        <!-- 載入 YAML 設定檔 -->
+        <param from="$(var source_config)"/>
+        <param from="$(var mode_config)"/>
+
+        <!-- 指定影像來源與輸出模式 -->
+        <param name="source_type" value="$(var source)"/>
+        <param name="mode" value="$(var mode)"/>
+
+    </node>
+
+</launch>

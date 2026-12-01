@@ -1,259 +1,136 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""共用串流參數, 驗證與 FrameBuffer 到 MediaMTX 的推流流程."""
+"""
+File    : _framebuffer_streaming.py
+Author  : FantasyWilly
+Email   : bc697522h04@gmail.com
+SPDX-License-Identifier: Apache-2.0
+
+功能總覽:
+    • 整合 FrameBuffer 影像來源與 GStreamer 串流輸出器
+    • 持續讀取最新 BGR 影格並發布至 MediaMTX
+    • 保留影像接收時間戳記並傳遞至串流輸出器
+    • 支援自訂執行條件與影像讀取逾時處理
+    • 使用 ROS2 Logger 輸出串流設定與執行狀態
+    • 統一管理影像來源與串流輸出資源
+
+遵循:
+    • Google Python Style Guide (含區段標題)
+    • PEP 8 (行寬 ≤ 88, snake_case, 2 空行區段分隔)
+"""
 
 # ------------------------------------------------------------------------------------ #
 # Import
 # ------------------------------------------------------------------------------------ #
-import argparse
+# 標準庫
 from collections.abc import Callable
 from contextlib import ExitStack
-import logging
-import math
-import time
-from typing import Protocol
 
-import numpy as np
+# ROS2 Python API
+from rclpy.node import Node
+from rclpy.logging import get_logger
 
-from vision_core_pkg.streaming import GStreamerVideoOutput
+# 專案模組
+from vision_core_pkg.framebuffer import BaseFrameBuffer
+from vision_core_pkg.streaming import GStreamerStreamingOutput, StreamingConfig
 
-# ------------------------------------------------------------------------------------ #
-# RTSP 串流預設參數
-# ------------------------------------------------------------------------------------ #
-OUTPUT_URL = "rtsp://127.0.0.1:8554/live/stream"
-
-OUTPUT_FPS = 30
-
-OUTPUT_BITRATE = "2M"
 
 # ------------------------------------------------------------------------------------ #
-# Timeout 與警告預設參數
+# ROS2 Logger
 # ------------------------------------------------------------------------------------ #
-OPEN_TIMEOUT = 5.0
+log = get_logger("Streaming")
 
-READ_TIMEOUT = 0.5
-
-WARNING_INTERVAL = 5.0
 
 # ------------------------------------------------------------------------------------ #
-# FrameBuffer 介面定義
-# ------------------------------------------------------------------------------------ #
-class FrameBufferProtocol(Protocol):
-    """定義影像串流模組所需的 FrameBuffer 共用介面"""
-
-    def get_frame_size(self) -> tuple[int, int]:
-        """取得影像解析度."""
-        ...
-
-    def read_with_timestamp(
-        self,
-        timeout: float,
-    ) -> tuple[np.ndarray, int] | None:
-        """讀取最新影格與影像接收時間戳記."""
-        ...
-
-    def release(self) -> None:
-        """釋放影像接收器資源."""
-        ...
-
-# ------------------------------------------------------------------------------------ #
-# 建立 RTSP 串流發布參數
-# ------------------------------------------------------------------------------------ #
-def add_output_arguments(
-    parser: argparse.ArgumentParser,
-    *,
-    output_url: str = OUTPUT_URL,
-    output_fps: int = OUTPUT_FPS,
-    output_bitrate: str = OUTPUT_BITRATE,
-) -> None:
-    """建立共用的 RTSP 串流發布參數"""
-
-    output_group = parser.add_argument_group("RTSP 串流發布參數")
-
-    output_group.add_argument(
-        "--output-url",
-        type=str,
-        default=output_url,
-        metavar="URL",
-        help="MediaMTX RTSP 串流發布位址",
-    )
-
-    output_group.add_argument(
-        "--output-fps",
-        type=int,
-        default=output_fps,
-        metavar="FPS",
-        help="RTSP 串流輸出影格率 (Frames per Second)",
-    )
-
-    output_group.add_argument(
-        "--output-bitrate",
-        type=str,
-        default=output_bitrate,
-        metavar="BITRATE",
-        help="串流編碼位元率, 例如 500K, 2M, 4M",
-    )
-
-# ------------------------------------------------------------------------------------ #
-# 建立 Timeout 參數
-# ------------------------------------------------------------------------------------ #
-def add_timeout_arguments(
-    parser: argparse.ArgumentParser,
-    *,
-    open_timeout: float = OPEN_TIMEOUT,
-    read_timeout: float = READ_TIMEOUT,
-) -> None:
-    """建立共用的影像來源逾時參數"""
-
-    timeout_group = parser.add_argument_group("Timeout 逾時參數")
-
-    timeout_group.add_argument(
-        "--open-timeout",
-        type=float,
-        default=open_timeout,
-        metavar="SEC",
-        help="影像來源開啟逾時時間 (Seconds)",
-    )
-
-    timeout_group.add_argument(
-        "--read-timeout",
-        type=float,
-        default=read_timeout,
-        metavar="SEC",
-        help="影像讀取逾時時間 (Seconds)",
-    )
-
-# ------------------------------------------------------------------------------------ #
-# 驗證 RTSP 串流發布參數
-# ------------------------------------------------------------------------------------ #
-def validate_output_arguments(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-) -> None:
-    """驗證 RTSP 串流發布參數"""
-
-    args.output_url = args.output_url.strip()
-
-    if not args.output_url.startswith(("rtsp://", "rtsps://")):
-        parser.error("output-url 必須為 RTSP 或 RTSPS 位址")
-
-    if args.output_fps <= 0:
-        parser.error("output-fps 必須大於 0")
-
-    args.output_bitrate = args.output_bitrate.strip()
-
-    if not args.output_bitrate:
-        parser.error("output-bitrate 不可為空字串")
-
-# ------------------------------------------------------------------------------------ #
-# 驗證 Timeout 參數
-# ------------------------------------------------------------------------------------ #
-def validate_timeout_arguments(
-    parser: argparse.ArgumentParser,
-    args: argparse.Namespace,
-) -> None:
-    """驗證影像來源開啟與讀取逾時參數"""
-
-    if not math.isfinite(args.open_timeout) or args.open_timeout <= 0:
-        parser.error("open-timeout 必須為大於 0 的有限數值")
-
-    if not math.isfinite(args.read_timeout) or args.read_timeout <= 0:
-        parser.error("read-timeout 必須為大於 0 的有限數值")
-
-# ------------------------------------------------------------------------------------ #
-# 執行 GStreamer RTSP 影像串流
+# FrameBuffer RTSP 串流發布
 # ------------------------------------------------------------------------------------ #
 def run_streaming(
-    source_factory: Callable[[], FrameBufferProtocol],
+    source_factory: Callable[[], BaseFrameBuffer],
     *,
-    output_url: str = OUTPUT_URL,
-    output_fps: int = OUTPUT_FPS,
-    output_bitrate: str = OUTPUT_BITRATE,
-    read_timeout: float = READ_TIMEOUT,
-    warning_interval: float = WARNING_INTERVAL,
+    server_url: str = StreamingConfig.server_url,
+    server_fps: int = StreamingConfig.server_fps,
+    server_bitrate: str = StreamingConfig.server_bitrate,
+    keep_running: Callable[[], bool] = lambda: True,
 ) -> int:
-    """初始化影像來源並持續將影像串流發布至 MediaMTX"""
+    """
+    持續讀取 FrameBuffer 最新影格並發布至 MediaMTX
 
-    # -------------------------------------------------------------------------------- #
-    # 驗證內部執行參數
-    # -------------------------------------------------------------------------------- #
+    args:
+        source_factory - 建立 FrameBuffer 影像來源的回呼函式
+        server_url     - RTSP 串流發布位址
+        server_fps     - 串流輸出影格率
+        server_bitrate - 串流編碼位元率, 例如 500K / 2M / 4M
+        keep_running   - 控制串流是否持續執行的回呼函式
 
-    if not math.isfinite(read_timeout) or read_timeout <= 0:
-        raise ValueError("read_timeout 必須為大於 0 的有限數值")
+    returns:
+        int - 正常結束時回傳 0
 
-    if not math.isfinite(warning_interval) or warning_interval <= 0:
-        raise ValueError("warning_interval 必須為大於 0 的有限數值")
-
-    # -------------------------------------------------------------------------------- #
-    # 初始化日誌
-    # -------------------------------------------------------------------------------- #
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
-
-    # -------------------------------------------------------------------------------- #
-    # 初始化影像來源與 RTSP 串流輸出
-    # -------------------------------------------------------------------------------- #
+    raises:
+        Exception - 影像來源初始化或串流發布失敗
+    """
 
     try:
+
+        # --- 統一管理影像來源與串流資源 --- #
         with ExitStack() as resources:
 
-            # --- 初始化影像來源 --- #
-            source = source_factory()
-
+            # --- 初始化 FrameBuffer 影像來源 --- #
+            source: BaseFrameBuffer = source_factory()
             resources.callback(source.release)
 
-            # --- 初始化 GStreamer RTSP 串流輸出 --- #
-            output = GStreamerVideoOutput(
-                url=output_url,
-                fps=output_fps,
-                bitrate=output_bitrate,
+            # --- 取得影像來源尺寸 --- #
+            width, height = source.get_frame_size()
+
+            log.info(f"影像來源已開啟, 解析度: {width}x{height}")
+
+            # --- 初始化 GStreamer RTSP 串流輸出器 --- #
+            output = GStreamerStreamingOutput(
+                server_url=server_url,
+                server_fps=server_fps,
+                server_bitrate=server_bitrate,
             )
 
+            # --- 註冊串流輸出資源釋放函式 --- #
             resources.callback(output.close)
 
-            logging.info(
-                "來源已開啟, 尺寸: %s, 輸出: %s",
-                source.get_frame_size(),
-                output_url,
-            )
+            # --- 輸出串流執行資訊 --- #
+            log.info(f"RTSP 串流輸出位址: {server_url}")
+            log.info("開始發布影像, Ctrl+C 結束")
 
-            # ------------------------------------------------------------------------ #
-            # 持續讀取影像並發布 RTSP 串流
-            # ------------------------------------------------------------------------ #
+            # --- 持續讀取並發布最新影格 --- #
+            while keep_running():
 
-            last_warning = time.monotonic() - warning_interval
+                # --- 讀取最新影格與接收時間戳記 --- #
+                sample = source.read_with_timestamp(timeout=0.5)
 
-            while True:
-
-                sample = source.read_with_timestamp(
-                    timeout=read_timeout,
-                )
-
-                # --- 影像逾時或未收到新影格 --- #
+                # --- 檢查影像讀取逾時 --- #
                 if sample is None:
-                    now = time.monotonic()
 
-                    if now - last_warning >= warning_interval:
-                        logging.warning(
-                            "尚未收到新影格, 請檢查影像來源"
-                        )
-                        last_warning = now
+                    # 限制警告訊息輸出頻率, 避免大量重複訊息
+                    log.warning(
+                        "尚未收到新影格, 請檢查影像來源",
+                        throttle_duration_sec=5.0,
+                    )
 
                     continue
 
-                # --- 取得影像與時間戳記 --- #
+                # --- 取得 BGR 影格與接收時間戳記 --- #
                 frame, received_ns = sample
 
+                # --- 將影格與接收時間戳記傳遞至串流輸出器 --- #
                 output.submit(
                     frame,
                     received_ns=received_ns,
                 )
 
+    # --- 處理使用者停止訊號 --- #
     except KeyboardInterrupt:
-        logging.info("已停止串流")
+        log.info("收到停止訊號, 已停止串流")
+
+    # --- 處理串流執行異常 --- #
+    except Exception as exc:
+        log.error(f"串流執行失敗: {exc}")
+        raise
 
     return 0

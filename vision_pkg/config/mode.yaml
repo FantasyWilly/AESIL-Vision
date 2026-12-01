@@ -1,0 +1,14 @@
+/**:
+  ros__parameters:
+
+    # --- MediaMTX RTSP Streaming --- #
+    server_url: "rtsp://127.0.0.1:8554/live/stream"
+    server_fps: 30
+    server_bitrate: "2M"
+
+    # --- GStreamer SHM Tee --- #
+    output_paths:
+      - "/tmp/streaming.sock"
+      - "/tmp/video_streaming.sock"
+
+    shm_size: 67108864

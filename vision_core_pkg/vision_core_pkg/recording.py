@@ -30,13 +30,13 @@ import math
 from pathlib import Path
 from queue import Empty, Full, Queue
 from uuid import uuid4
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 # 第三方套件
 import cv2
 import numpy as np
 
-# ROS 2 Python API
+# ROS2 Python API
 from rclpy.node import Node
 
 
@@ -61,41 +61,33 @@ class RecordingConfig:
     max_minutes: int = 30
 
     # ------------------------- 讀取 ROS 2 錄影參數 ------------------------- #
+    def validate(self) -> None:
+        if type(self.recoding_enable) is not bool:
+            raise ValueError("recoding_enable 必須為布林值")
+        self.directory = self.directory.strip()
+        if not self.directory:
+            raise ValueError("directory 不可為空")
+        for name in ("recoding_fps", "max_minutes"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} 必須為有限正數")
+        if self.recoding_fps * self.max_minutes * 60 < 1:
+            raise ValueError("錄影上限至少需容納一幀")
+
     @classmethod
     def from_node(cls, node: Node) -> "RecordingConfig":
-
-        # --- 宣告參數 --- #
-        node.declare_parameter("recoding_enable", False)
-        node.declare_parameter("directory", "~/recordings")
-        node.declare_parameter("recoding_fps", 30)
-        node.declare_parameter("max_minutes", 30)
-
-        # --- 讀取參數 --- #
-        recoding_enable = node.get_parameter("recoding_enable").value
-        directory = node.get_parameter("directory").value
-        recoding_fps = node.get_parameter("recoding_fps").value
-        max_minutes = node.get_parameter("max_minutes").value
-
-        cfg = cls(
-            recoding_enable=recoding_enable,
-            directory=directory,
-            recoding_fps=recoding_fps,
-            max_minutes=max_minutes,
-        )
-
-        if not recoding_enable:
-            return cfg
-
-        # --- 輸出錄影設定 --- #
+        defaults = cls()
+        values = {}
+        for item in fields(cls):
+            node.declare_parameter(item.name, getattr(defaults, item.name))
+            values[item.name] = node.get_parameter(item.name).value
+        config = cls(**values)
+        config.validate()
         log = node.get_logger().info
-        log(f"[YAML]: Recording Config")
-        log(f"[Param] recoding_enable   : {cfg.recoding_enable}")
-        log(f"[Param] directory         : {cfg.directory}")
-        log(f"[Param] recoding_fps      : {cfg.recoding_fps}")
-        log(f"[Param] max_minutes       : {cfg.max_minutes}")
-        log("-------------------------------------------------------------------------")
-
-        return cfg
+        log(f"[{cls.__name__}]")
+        for item in fields(config):
+            log(f"[Param] {item.name:<22}: {getattr(config, item.name)}")
+        return config
 
 
 # ------------------------------------------------------------------------------------ #
@@ -114,19 +106,19 @@ class Recording:
     def __init__(
         self,
         directory: str = "~/recordings",
-        fps: float = 30,
+        recoding_fps: float = 30,
         max_minutes: float = 30.0,
     ):
 
         # --- 檢查錄影參數 --- #
-        if not np.isfinite(fps) or fps <= 0:
+        if not np.isfinite(recoding_fps) or recoding_fps <= 0:
             raise ValueError("錄影 fps 必須為有限正數")
         if not np.isfinite(max_minutes) or max_minutes <= 0:
             raise ValueError("max_minutes 必須為有限正數")
 
         # --- 設定錄影上限 --- #
         self.max_minutes = float(max_minutes)
-        self._max_frames = math.floor(self.max_minutes * 60 * fps)
+        self._max_frames = math.floor(self.max_minutes * 60 * recoding_fps)
 
         if self._max_frames < 1:
             raise ValueError("錄影上限至少需容納一幀")
@@ -138,7 +130,7 @@ class Recording:
         # --- 初始化錄影檔案與狀態 --- #
         self.directory = Path(directory).expanduser().resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.fps = fps
+        self.fps = recoding_fps
         self.path = None
         self.dropped_frames = 0
         self.error = None

@@ -22,61 +22,13 @@ SPDX-License-Identifier: Apache-2.0
 # 標準庫
 import threading
 import time
+import warnings
 from queue import Empty, Full, Queue
 from typing import Optional
-from dataclasses import dataclass
 
 # 第三方套件
 import cv2
 import numpy as np
-
-# ROS 2 Python API
-from rclpy.node import Node
-
-
-# ------------------------------------------------------------------------------------ #
-# FrameBufferConfig 讀取影像參數設定
-# ------------------------------------------------------------------------------------ #
-@dataclass
-class FrameBufferConfig:
-    """
-    影像讀取器參數設定
-
-    args:
-        • camera_source     - 相機來源
-        • camera_width      - 影像寬度
-        • camera_height     - 影像高度
-    """
-    camera_source: str
-    camera_width: int
-    camera_height: int
-
-    @classmethod
-    def from_node(cls, node: Node) -> "FrameBufferConfig":
-        # --- 宣告參數 --- #
-        node.declare_parameter("camera_source", "/tmp/streaming.sock")
-        node.declare_parameter("camera_width", 1280)
-        node.declare_parameter("camera_height", 720)
-
-        # --- 讀取參數 --- #
-        camera_source           = node.get_parameter("camera_source").value
-        camera_width            = node.get_parameter("camera_width").value
-        camera_height           = node.get_parameter("camera_height").value
-
-        cfg = cls(
-            camera_source       = camera_source,
-            camera_width        = camera_width,
-            camera_height       = camera_height,
-        )
-
-        log = node.get_logger().info
-        log(f"[YAML]: FrameBuffer Config")
-        log(f"[Param] camera_source         : {cfg.camera_source}")
-        log(f"[Param] camera_width          : {cfg.camera_width}")
-        log(f"[Param] camera_height         : {cfg.camera_height}")
-        log("-------------------------------------------------------------------------")
-
-        return cfg
 
 
 # ------------------------------------------------------------------------------------ #
@@ -155,14 +107,14 @@ class _GStreamerCapture:
 # ------------------------------------------------------------------------------------ #
 # 僅保留最新影格的接收器
 # ------------------------------------------------------------------------------------ #
-class _LatestFrameBuffer:
+class BaseFrameBuffer:
     """
     使用背景執行緒持續接收影像, 並只保留最新一張影格
 
     功能總覽:
         • 支援 RTSP, RTP/H.264 UDP 與 GStreamer SHM 影像來源
         • 支援 OpenCV FFmpeg 與 GStreamer 接收後端
-        • 當 OpenCV 缺少 GStreamer 後端時, 使用原生 GStreamer
+        • GStreamer 管線直接使用原生 API, 避免 OpenCV 開啟時阻塞
         • 使用獨立執行緒持續讀取並解碼影像
         • 使用容量為 1 的 Queue 保留最新影格
         • 提供純影像讀取與附帶接收時間戳記的讀取介面
@@ -179,10 +131,8 @@ class _LatestFrameBuffer:
         if backend not in (cv2.CAP_FFMPEG, cv2.CAP_GSTREAMER):
             raise ValueError("逾時控制僅支援 CAP_FFMPEG / CAP_GSTREAMER")
 
-        native_gstreamer = (
-            backend == cv2.CAP_GSTREAMER
-            and not cv2.videoio_registry.hasBackend(backend)
-        )
+        # 原生 appsink 使用有限等待, 不經 OpenCV 的啟動與 preroll 等待.
+        native_gstreamer = backend == cv2.CAP_GSTREAMER
         if not native_gstreamer and not cv2.videoio_registry.hasBackend(backend):
             raise RuntimeError(f"目前 OpenCV 不支援 backend={backend}")
 
@@ -205,6 +155,7 @@ class _LatestFrameBuffer:
 
         for attempt in range(1, retry + 1):
             cap = None
+            deadline = time.monotonic() + timeout
 
             try:
                 if native_gstreamer:
@@ -251,15 +202,19 @@ class _LatestFrameBuffer:
 
         # --- 等待實際影格, 確保尺寸已知, 保留第一幀供呼叫端使用 --- #
         try:
-            sample = self.read_with_timestamp(timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            sample = self.read_with_timestamp(remaining)
             if sample is None:
-                raise RuntimeError("開啟來源後未在期限內收到第一幀")
+                raise TimeoutError(f"影像來源未在 {timeout:g} 秒內開啟並收到第一幀")
             try:
                 self._queue.put_nowait(sample)
             except Full:
                 pass
         except BaseException:
-            self.release()
+            try:
+                self.release()
+            except Exception as cleanup_error:
+                warnings.warn(f"影像接收器清理失敗: {cleanup_error}", RuntimeWarning)
             raise
 
     # -------------------- 持續讀取, 只保留最新一張, 結束時關閉來源 -------------------- #
@@ -300,21 +255,27 @@ class _LatestFrameBuffer:
     def read_with_timestamp(
         self, timeout: float = 0.5,
     ) -> Optional[tuple[np.ndarray, int]]:
-        if timeout < 0:
-            raise ValueError("timeout 不可為負數")
-        if self._stop.is_set():
-            return None
-        if self._error is not None:
-            raise RuntimeError("影像接收執行緒失敗") from self._error
-        try:
-            sample = self._queue.get(timeout=timeout)
+        if not np.isfinite(timeout) or timeout < 0:
+            raise ValueError("timeout 必須為非負有限數值")
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._stop.is_set():
+                return None
+            if self._error is not None:
+                raise RuntimeError("影像接收執行緒失敗") from self._error
+            # 短暫等待後重新檢查錯誤, 避免已失敗仍等滿首幀逾時.
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                sample = self._queue.get(timeout=min(remaining, 0.05))
+            except Empty:
+                if self._error is not None:
+                    raise RuntimeError("影像接收執行緒失敗") from self._error
+                if time.monotonic() >= deadline:
+                    return None
+                continue
             if self._error is not None:
                 raise RuntimeError("影像接收執行緒失敗") from self._error
             return None if self._stop.is_set() else sample
-        except Empty:
-            if self._error is not None:
-                raise RuntimeError("影像接收執行緒失敗") from self._error
-            return None
 
     # ---------------------------- 護取影格尺寸 ---------------------------- #
     def get_frame_size(self):
@@ -355,29 +316,29 @@ class _LatestFrameBuffer:
 # ------------------------------------------------------------------------------------ #
 # 接收 HDMI / Webcam 硬體裝置
 # ------------------------------------------------------------------------------------ #
-class V4L2FrameBuffer(_LatestFrameBuffer):
+class V4L2FrameBuffer(BaseFrameBuffer):
     """
     透過 GStreamer / V4L2 讀取本機影像裝置,
     轉換為 BGR 格式並提供最新影格
 
     args:
-        device  - V4L2 裝置路徑
-        width   - 影像擷取寬度
-        height  - 影像擷取高度
-        fps     - 影像擷取幀率
-        fourcc  - 影像格式 (MJPG / YUYV / YUY2 / UYVY / NV12)
-        timeout - 等待影像來源啟動的逾時時間 (秒)
-        retry   - 影像來源開啟的最大嘗試次數
-        backend - OpenCV 擷取後端 (GStreamer)
+        device     - V4L2 裝置路徑
+        src_width  - 影像擷取寬度
+        src_height - 影像擷取高度
+        src_fps    - 影像擷取幀率
+        src_fourcc - 影像格式 (MJPG / YUYV / YUY2 / UYVY / NV12)
+        timeout    - 等待影像來源啟動的逾時時間 (秒)
+        retry      - 影像來源開啟的最大嘗試次數
+        backend    - OpenCV 擷取後端 (GStreamer)
     """
 
     def __init__(
         self,
         device: str = "/dev/video0",
-        width: int = 1280,
-        height: int = 720,
-        fps: int = 30,
-        fourcc: str = "MJPG",
+        src_width: int = 1280,
+        src_height: int = 720,
+        src_fps: float = 30.0,
+        src_fourcc: str = "MJPG",
         timeout: float = 5.0,
         retry: int = 1,
         backend: int | None = None,
@@ -388,11 +349,20 @@ class V4L2FrameBuffer(_LatestFrameBuffer):
             raise ValueError("device 必須為有效裝置路徑")
 
         for name, value in (
-            ("width", width), ("height", height),
-            ("fps", fps), ("retry", retry)
+            ("src_width", src_width), 
+            ("src_height", src_height),
+            ("retry", retry)
         ):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} 必須為正整數")
+
+        if (
+            isinstance(src_fps, bool)
+            or not isinstance(src_fps, (int, float))
+            or not np.isfinite(src_fps)
+            or src_fps <= 0
+        ):
+            raise ValueError("src_fps 必須為有限正數")
 
         if not np.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout 必須為有限正數")
@@ -409,11 +379,11 @@ class V4L2FrameBuffer(_LatestFrameBuffer):
             "NV12": "NV12",
         }
 
-        if not isinstance(fourcc, str) or fourcc.upper() not in formats:
+        if not isinstance(src_fourcc, str) or src_fourcc.upper() not in formats:
             raise ValueError("不支援的影像格式")
 
-        fmt = formats[fourcc.upper()]
-        mode = f"width={width},height={height},framerate={fps}/1"
+        fmt = formats[src_fourcc.upper()]
+        mode = f"width={src_width},height={src_height},framerate={src_fps}/1"
 
         source_caps = (
             f"image/jpeg,{mode} ! jpegdec"
@@ -436,14 +406,14 @@ class V4L2FrameBuffer(_LatestFrameBuffer):
             timeout,
             retry,
             cv2.CAP_GSTREAMER,
-            (width, height),
+            (src_width, src_height),
         )
 
 
 # ------------------------------------------------------------------------------------ #
 # 接收 RTSP 影像流
 # ------------------------------------------------------------------------------------ #
-class RTSPFrameBuffer(_LatestFrameBuffer):
+class RTSPFrameBuffer(BaseFrameBuffer):
     """
     使用 GStreamer 接收 RTSP H.264 影像流
 
@@ -451,18 +421,18 @@ class RTSPFrameBuffer(_LatestFrameBuffer):
         • 使用 TCP 接收 RTSP H.264 影像
         • 使用 GStreamer 解碼並轉換為 BGR 格式
         • 使用 appsink 限制緩衝影格數量
-        • 透過 _LatestFrameBuffer 持續接收並保留最新影格
+        • 透過 BaseFrameBuffer 持續接收並保留最新影格
         • 支援影像來源開啟逾時與重試機制
 
     args:
-        src     - RTSP 影像來源位址
+        src_url - RTSP 影像來源位址
         timeout - 等待第一張影格的最長時間, 單位為秒
         retry   - 開啟影像來源的最大嘗試次數
     """
 
     def __init__(
         self,
-        src: str,
+        src_url: str,
         timeout: float = 5.0,
         retry: int = 1,
     ) -> None:
@@ -475,7 +445,7 @@ class RTSPFrameBuffer(_LatestFrameBuffer):
         latency = 100
 
         # 跳脫 RTSP URL 中的特殊字元, 避免破壞 Pipeline 字串格式
-        escaped = src.replace("\\", "\\\\").replace('"', '\\"')
+        escaped = src_url.replace("\\", "\\\\").replace('"', '\\"')
 
         # --- 建立 GStreamer RTSP 接收管線 --- #
         # 接收 RTSP H.264 串流並解碼為 BGR
@@ -503,7 +473,7 @@ class RTSPFrameBuffer(_LatestFrameBuffer):
 # ------------------------------------------------------------------------------------ #
 # 接收 UDP 發送的 RTP/H.264 影像流 並解碼成 BGR
 # ------------------------------------------------------------------------------------ #
-class UDPFrameBuffer(_LatestFrameBuffer):
+class UDPFrameBuffer(BaseFrameBuffer):
     """
     接收 UDP RTP/H.264 \\
     必須採用 GStreamer pipeline 方式接收, 無法支援 FFmpeg 方式接收
@@ -513,13 +483,15 @@ class UDPFrameBuffer(_LatestFrameBuffer):
         • udp_port  - UDP Port
         • timeout   - 最長等待時間
         • retry     - 重起次數
+        • backend   - OpenCV 擷取後端 (GStreamer)
     """
     def __init__(
         self, 
         udp_host: str = "127.0.0.1", 
         udp_port: int = 5600, 
         timeout: float = 5.0,
-        retry: int = 1, backend: int | None = None
+        retry: int = 1, 
+        backend: int | None = None
     ) -> None:
 
         # --- 檢查參數設定 --- #
@@ -551,147 +523,215 @@ class UDPFrameBuffer(_LatestFrameBuffer):
 # ------------------------------------------------------------------------------------ #
 # 接收 shmsink 發送的 BGR 影像
 # ------------------------------------------------------------------------------------ #
-class SHMFrameBuffer(_LatestFrameBuffer):
+class SHMFrameBuffer(BaseFrameBuffer):
     """
     接收 shmsink 發送的 BGR 影像 \\
     GStreamer 影像流的格式必須是 BGR 且尺寸要與 發送端 相同
 
     args:
-        • src       - 影像流地址
-        • width     - 影像寬度
-        • height    - 影像高度
-        • timeout   - 最長等待時間
+        • src_path   - 影像流地址
+        • src_width  - 影像寬度
+        • src_height - 影像高度
+        • timeout    - 最長等待時間
+        • retry      - 重起次數
     """
     def __init__(
         self, 
-        src: str, 
-        width: int, 
-        height: int, 
-        timeout: float = 5.0
+        src_path: str, 
+        src_width: int, 
+        src_height: int, 
+        timeout: float = 5.0,
+        retry: int = 1,
     ) -> None:
         
-        if width <= 0 or height <= 0:
+        if src_width <= 0 or src_height <= 0:
             raise ValueError("影像寬高必須為正數")
         
-        escaped = src.replace("\\", "\\\\").replace('"', '\\"')
+        escaped = src_path.replace("\\", "\\\\").replace('"', '\\"')
         pipeline = (
             f'shmsrc socket-path="{escaped}" is-live=true do-timestamp=true ! '
-            f"video/x-raw,format=BGR,width={width},height={height},framerate=0/1 ! "
+            f"video/x-raw,format=BGR,width={src_width},"
+            f"height={src_height},framerate=0/1 ! "
             "appsink max-buffers=1 drop=true sync=false enable-last-sample=false"
         )
 
-        self._start(pipeline, timeout, 1, cv2.CAP_GSTREAMER, (width, height))
+        self._start(pipeline, timeout, retry, cv2.CAP_GSTREAMER, (src_width, src_height))
 
 
 # ------------------------------------------------------------------------------------ #
 # 讀取本機 Pi MIPI 相機, 輸出最新 BGR 影格
 # ------------------------------------------------------------------------------------ #
-class PiMIPIFrameBuffer(_LatestFrameBuffer):
+class PiMIPIFrameBuffer(BaseFrameBuffer):
     """
     接收 Pi MIPI 相機 -> 輸出 BGR (Picamera2 RGB888 的陣列排列)
 
     args:
-        out_w           - 期望輸出寬度
-        out_h           - 期望輸出高度
-        timeout         - 啟動後等待第一張影格的秒數
-        camera_num      - 相機編號，預設 0
-        fps             - 可選的相機影格率
-        camera_controls - 可選的 Picamera2 控制參數
+        • camera_num      - 相機編號，預設 0
+        • src_width       - 期望輸出寬度
+        • src_height      - 期望輸出高度
+        • src_fps         - 可選的相機影格率
+        • timeout         - 啟動後等待第一張影格的秒數
+        • retry           - 重起次數
+        • camera_controls - 可選的 Picamera2 控制參數
     """
 
     def __init__(
         self,
-        out_w: int = 1280,
-        out_h: int = 720,
-        timeout: float = 5.0,
-        *,
         camera_num: int = 0,
-        fps: float = 30,
+        src_width: int = 1280,
+        src_height: int = 720,
+        src_fps: float = 30.0,
+        timeout: float = 5.0,
+        retry: int = 1,
+        *,
         camera_controls: dict | None = None,
     ) -> None:
 
-        # --- 檢查參數設定 --- #
-        if (not isinstance(out_w, int) or not isinstance(out_h, int)
-                or isinstance(out_w, bool) or isinstance(out_h, bool)
-                or out_w <= 0 or out_h <= 0):
+        # --- 檢查相機編號 --- #
+        if (not isinstance(camera_num, int)
+                or isinstance(camera_num, bool)
+                or camera_num < 0):
+            raise ValueError("camera_num 必須為非負整數")
+
+        # --- 檢查影像解析度 --- #
+        if (not isinstance(src_width, int) or not isinstance(src_height, int)
+                or isinstance(src_width, bool) or isinstance(src_height, bool)
+                or src_width <= 0 or src_height <= 0):
             raise ValueError("影像寬高必須為正整數")
-        if not np.isfinite(timeout) or timeout <= 0:
+
+        # --- 檢查相機影格率 --- #
+        if (isinstance(src_fps, bool)
+                or not np.isfinite(src_fps)
+                or not 0 < src_fps <= 1_000_000):
+            raise ValueError("src_fps 必須大於 0 且不超過 1000000")
+
+        # --- 檢查啟動逾時時間 --- #
+        if (isinstance(timeout, bool)
+                or not np.isfinite(timeout)
+                or timeout <= 0):
             raise ValueError("timeout 必須為有限正數")
 
-        if not isinstance(camera_num, int) or camera_num < 0:
-            raise ValueError("camera_num 必須為非負整數")
-        if fps is not None and (not np.isfinite(fps) or not 0 < fps <= 1_000_000):
-            raise ValueError("fps 必須為 0 到 1000000 之間的有限正數")
+        # --- 檢查啟動重試次數 --- #
+        if (not isinstance(retry, int)
+                or isinstance(retry, bool)
+                or retry < 0):
+            raise ValueError("retry 必須為非負整數")
+
+        # --- 初始化接收器狀態 --- #
+        self._stop = threading.Event()
+        self._queue = Queue(maxsize=1)
+        self._error = None
+        self._size = (src_width, src_height)
+        self._picam2 = None
+        self._release_lock = threading.Lock()
+
+        # --- 啟動相機與失敗重試 --- #
+        for attempt in range(retry + 1):
+
+            # --- 重置接收器狀態 --- #
+            self._stop.clear()
+            self._error = None
+
+            try:
+                self._pi_mipi_start(
+                    camera_num      = camera_num,
+                    timeout         = timeout,
+                    src_fps         = src_fps,
+                    camera_controls = camera_controls,
+                )
+                return
+
+            except Exception as exc:
+                self.release()
+
+                # --- 已達最大嘗試次數 --- #
+                if attempt >= retry:
+                    raise
+
+                # --- 等待後重新啟動相機 --- #
+                print(
+                    f"[WARNING] Pi-MIPI 相機啟動失敗: {exc}, "
+                    f"準備重試 ({attempt + 1}/{retry})",
+                    flush=True,
+                )
+                time.sleep(1.0)
+
+            except BaseException:
+                self.release()
+                raise
+
+
+    # ---------------------------- 啟動 Pi MIPI 相機 ---------------------------- #
+    def _pi_mipi_start(
+        self,
+        camera_num: int,
+        timeout: float,
+        src_fps: float,
+        camera_controls: dict | None,
+    ) -> None:
 
         # --- 引入 Pi 相機模組 --- #
         from picamera2 import Picamera2
         from libcamera import controls
 
-        # --------------------------------------------------------------
-        # 初始化接收器狀態
-        # stop          - 用於通知 reader 停止
-        # queue         - 用於存放最新影格, 最大容量為 1
-        # error         - 用於記錄 reader 執行緒的異常
-        # size          - 用於記錄影格尺寸, 若指定 expected_size, 則檢查接收影格是否符合
-        # picam2        - 存放 Picamera2 相機物件
-        # release_lock  - 資源釋放互斥鎖，避免多個執行緒同時釋放資源
-        # --------------------------------------------------------------
-        self._stop = threading.Event()
-        self._queue = Queue(maxsize=1)
-        self._error = None
-        self._size = (out_w, out_h)
-        self._picam2 = None
-        self._release_lock = threading.Lock()
-
         # --- 開啟 Pi MIPI 相機 --- #
-        try:
-            self._picam2 = Picamera2(camera_num)
+        self._picam2 = Picamera2(camera_num)
 
-            # --- 設定影像輸出格式 --- #
-            config = self._picam2.create_video_configuration(
-                main={"size": (out_w, out_h), "format": "RGB888"},
-                queue=False,
-            )
-            self._picam2.configure(config)
+        # --- 設定影像輸出格式 --- #
+        config = self._picam2.create_video_configuration(
+            main={
+                "size": self._size,
+                "format": "RGB888",
+            },
+            queue=False,
+        )
+        self._picam2.configure(config)
 
-            # --- 整合相機控制參數 --- #
-            settings = {
-                "AfMode": controls.AfModeEnum.Continuous,
-                **(camera_controls or {}),
-            }
+        # --- 整合相機控制參數 --- #
+        settings = {
+            "AfMode": controls.AfModeEnum.Continuous,
+            **(camera_controls or {}),
+        }
 
-            duration = round(1_000_000 / fps)
-            settings["FrameDurationLimits"] = (duration, duration)
+        duration = round(1_000_000 / src_fps)
+        settings["FrameDurationLimits"] = (duration, duration)
 
-            # --- 檢查並套用相機支援的控制參數 --- #
-            supported = self._picam2.camera_controls
+        # --- 檢查並套用相機支援的控制參數 --- #
+        supported = self._picam2.camera_controls
 
-            for name, value in settings.items():
-                if name not in supported:
-                    print(f"[WARNING] 相機不支援 {name}, 略過設定", flush=True)
-                    continue
-
-                try:
-                    self._picam2.set_controls({name: value})
-                except (ValueError, RuntimeError) as exc:
-                    print(f"[WARNING] 無法設定 {name}: {exc}", flush=True)
-
-            # --- 啟動相機並等待第一張影格 --- #
-            self._picam2.post_callback = self._on_frame
-            self._picam2.start()
-
-            sample = self.read_with_timestamp(timeout)
-            if sample is None:
-                raise RuntimeError("Pi-MIPI 相機未在期限內收到第一幀")
+        for name, value in settings.items():
+            if name not in supported:
+                print(
+                    f"[WARNING] 相機不支援 {name}, 略過設定",
+                    flush=True,
+                )
+                continue
 
             try:
-                self._queue.put_nowait(sample)
-            except Full:
-                pass
+                self._picam2.set_controls({name: value})
 
-        except BaseException:
-            self.release()
-            raise
+            except (ValueError, RuntimeError) as exc:
+                print(
+                    f"[WARNING] 無法設定 {name}: {exc}",
+                    flush=True,
+                )
+
+        # --- 設定影像接收回呼函式並啟動相機 --- #
+        self._picam2.post_callback = self._on_frame
+        self._picam2.start()
+
+        # --- 等待第一張有效影格 --- #
+        sample = self.read_with_timestamp(timeout)
+
+        if sample is None:
+            raise RuntimeError("Pi-MIPI 相機未在期限內收到第一幀")
+
+        # --- 將第一張影格放回佇列 --- #
+        try:
+            self._queue.put_nowait(sample)
+        except Full:
+            pass
+
 
     # ------------------------- 處理影像 & 紀錄影像格時間------------------------ #
     def _on_frame(self, request) -> None:
@@ -720,20 +760,39 @@ class PiMIPIFrameBuffer(_LatestFrameBuffer):
     # ---------------------------- 釋放影像資源 ---------------------------- #
     def release(self) -> None:
         with self._release_lock:
+
+            # --- 通知影像接收停止 --- #
             self._stop.set()
             camera = self._picam2
-            if camera is None:
-                return
-            try:
-                camera.stop()
-            finally:
+
+            if camera is not None:
+
+                # --- 移除影像接收回呼函式 --- #
+                camera.post_callback = None
+
+                # --- 停止相機 --- #
+                try:
+                    camera.stop()
+                except Exception as exc:
+                    print(
+                        f"[WARNING] 相機停止失敗: {exc}",
+                        flush=True,
+                    )
+
+                # --- 關閉相機 --- #
                 try:
                     camera.close()
+                except Exception as exc:
+                    print(
+                        f"[WARNING] 相機關閉失敗: {exc}",
+                        flush=True,
+                    )
                 finally:
-                    camera.post_callback = None
                     self._picam2 = None
-                    while True:
-                        try:
-                            self._queue.get_nowait()
-                        except Empty:
-                            break
+
+            # --- 清空影像佇列 --- #
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except Empty:
+                    break

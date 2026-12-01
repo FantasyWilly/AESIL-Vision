@@ -29,12 +29,12 @@ import threading
 import time
 from queue import Empty, Full, Queue
 from typing import Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 # 第三方套件
 import numpy as np
 
-# ROS 2 Python API
+# ROS2 Python API
 from rclpy.node import Node
 from rclpy.logging import get_logger
 
@@ -50,42 +50,62 @@ class StreamingConfig:
     """
     影像串流器參數設定
 
-    args:
-        • server_url        - 串流伺服器 URL
-        • server_fps        - 串流影格率
-        • server_bitrate    - 串流位元速率
+    Args:
+        server_url: MediaMTX RTSP 串流發布網址
+        server_fps: 串流輸出影格率
+        server_bitrate: 串流編碼位元率
     """
-    
+
     server_url: str = "rtsp://127.0.0.1:8554/live/stream"
     server_fps: int = 30
     server_bitrate: str = "2M"
 
+    # ---------------------------- 串流參數驗證 ---------------------------- #
+    def validate(self) -> None:
+
+        # --- 移除字串前後空白 --- #
+        self.server_url = self.server_url.strip()
+        self.server_bitrate = self.server_bitrate.strip()
+
+        # --- 驗證 RTSP 串流網址 --- #
+        if not self.server_url.startswith(("rtsp://", "rtsps://")):
+            raise ValueError("server_url 必須為 RTSP 或 RTSPS 網址")
+
+        # --- 驗證串流輸出 FPS --- #
+        if type(self.server_fps) is not int or self.server_fps <= 0:
+            raise ValueError("server_fps 必須為正整數")
+
+        # --- 驗證串流編碼位元率 --- #
+        if not self.server_bitrate:
+            raise ValueError("server_bitrate 不可為空")
+
+    # ---------------------------- 讀取 ROS2 參數 ---------------------------- #
     @classmethod
     def from_node(cls, node: Node) -> "StreamingConfig":
-        # --- 宣告參數 --- #
-        node.declare_parameter("server_url", "rtsp://127.0.0.1:8554/live/stream")
-        node.declare_parameter("server_fps", 30)
-        node.declare_parameter("server_bitrate", "2M")
 
-        # --- 讀取參數 --- #
-        server_url          = node.get_parameter("server_url").value
-        server_fps          = node.get_parameter("server_fps").value
-        server_bitrate      = node.get_parameter("server_bitrate").value
+        # --- 宣告並讀取 ROS2 參數 --- #
+        defaults = cls()
+        values = {}
 
-        cfg = cls(
-            server_url          = server_url,
-            server_fps          = server_fps,
-            server_bitrate      = server_bitrate,
-        )
+        for item in fields(cls):
+            node.declare_parameter(item.name, getattr(defaults, item.name))
+            values[item.name] = node.get_parameter(item.name).value
 
+        # --- 建立並驗證設定物件 --- #
+        config = cls(**values)
+        config.validate()
+
+        # --- 輸出參數設定資訊 --- #
         log = node.get_logger().info
-        log(f"[YAML]: Streaming Config")
-        log(f"[Param] server_url            : {cfg.server_url}")
-        log(f"[Param] server_fps            : {cfg.server_fps}")
-        log(f"[Param] server_bitrate        : {cfg.server_bitrate}")
+
+        log(f"[{cls.__name__}]")
+
+        for item in fields(config):
+            log(f"[Param] {item.name:<22}: {getattr(config, item.name)}")
+
         log("-------------------------------------------------------------------------")
 
-        return cfg
+        return config
 
 
 # ------------------------------------------------------------------------------------ #
@@ -106,17 +126,17 @@ class _FFmpegStreaming:
 
     def __init__(
         self, 
-        rtsp_url: str, 
-        fps: int = 30, 
-        bitrate: str = "2M"
+        server_url: str, 
+        server_fps: int = 30, 
+        server_bitrate: str = "2M"
     ):
         # --------------------------------------------------------------
         # 初始化串流發布參數
-        # rtsp_url - RTSP / MediaMTX 伺服器位址
+        # server_url - RTSP / MediaMTX 伺服器位址
         # fps      - 影像串流影格率
         # bitrate  - H.264 編碼目標位元率
         # --------------------------------------------------------------
-        self.rtsp_url, self.fps, self.bitrate = rtsp_url, fps, bitrate
+        self.server_url, self.fps, self.bitrate = server_url, server_fps, server_bitrate
 
         # --------------------------------------------------------------
         # 初始化串流發布器狀態
@@ -143,7 +163,7 @@ class _FFmpegStreaming:
                 "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                 "-b:v", self.bitrate, "-maxrate", self.bitrate,
                 "-bufsize", self.bitrate, "-pix_fmt", "yuv420p",
-                "-g", str(self.fps), "-an", "-f", "rtsp", self.rtsp_url,
+                "-g", str(self.fps), "-an", "-f", "rtsp", self.server_url,
             ]
             self.ffmpeg = subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -210,6 +230,119 @@ class _FFmpegStreaming:
 
 
 # ------------------------------------------------------------------------------------ #
+# FFmpeg 推流主程式
+# ------------------------------------------------------------------------------------ #
+class FFmpegVideoOutput:
+    """
+    FFmpeg 影像串流輸出 [管理器]
+
+    功能總覽:
+        • 初始化 FFmpeg 串流參數與發布器
+        • 使用 Queue 管理最新影格
+        • 使用背景執行緒進行影像編碼與推流
+        • 根據影像尺寸自動建立或重啟串流管線
+        • 處理 RTSP 串流異常與自動重新連線
+        • 管理背景執行緒與 FFmpeg 資源釋放
+    """
+
+    def __init__(
+        self, 
+        server_url: str = "rtsp://127.0.0.1:8554/live/stream", 
+        server_fps: int = 30, 
+        server_bitrate: str = "2M"
+    ):
+        
+        # --- 檢查 FPS 參數 --- #
+        if not np.isfinite(server_fps) or server_fps <= 0:
+            raise ValueError("fps 必須為有限正數")
+
+        # --------------------------------------------------------------
+        # 初始化串流輸出狀態
+        # queue      - 存放最新影格, 最大容量為 1
+        # stop_event - 用於通知背景執行緒停止運作
+        # --------------------------------------------------------------
+        self.queue = Queue(maxsize=1)
+        self.stop_event = threading.Event()
+
+        # --------------------------------------------------------------
+        # 初始化 FFmpeg 串流發布器
+        # streamer - 負責 H.264 編碼與 RTSP 發布
+        # size     - 記錄目前串流影像尺寸, 用於判斷是否重啟串流
+        # --------------------------------------------------------------
+        self.streamer = _FFmpegStreaming(server_url, server_fps, server_bitrate)
+        self.size = None
+
+        # --- 建立並啟動背景推流執行緒 --- #
+        self.thread = threading.Thread(
+            target=self._run,
+            name="VideoOutput",
+            daemon=True,
+        )
+        self.thread.start()
+
+    # ----------------------------- 接收影像 ----------------------------- #
+    def submit(self, frame: np.ndarray) -> None:
+        if self.stop_event.is_set():
+            raise RuntimeError("VideoOutput 已關閉")
+
+        try:
+            self.queue.get_nowait()
+        except Empty:
+            pass
+
+        try:
+            self.queue.put_nowait(frame.copy())
+        except Full:
+            pass
+
+    # --------------------------- 關閉 FFmpeg -------------------------- #
+    def _close_process(self):
+        self.streamer.stop()
+        self.size = None
+
+    # ----------------------------- 寫入影像 ----------------------------- #
+    def _write(self, frame: np.ndarray):
+        height, width = frame.shape[:2]
+
+        if self.size != (width, height):
+            self.streamer.start(width, height)
+            self.size = (width, height)
+
+        self.streamer.write_frame(frame)
+
+    # ---------------------------- 背景推流執行緒 --------------------------- #
+    def _run(self):
+        try:
+            while not self.stop_event.is_set():
+
+                try:
+                    frame = self.queue.get(timeout=0.1)
+                except Empty:
+                    continue
+
+                if self.stop_event.is_set():
+                    break
+
+                try:
+                    self._write(frame)
+
+                except (OSError, ValueError) as exc:
+                    get_logger("VideoOutput").error(
+                        f"RTSP 輸出失敗, 將重新連線: {exc}"
+                    )
+                    self._close_process()
+                    self.stop_event.wait(1.0)
+
+        finally:
+            self._close_process()
+
+    # --------------------------- 關閉背景推流執行緒 -------------------------- #
+    def close(self):
+        self.stop_event.set()
+        self.thread.join()
+
+
+# ------------------------------------------------------------------------------------ #
 # GStreamer H.264 編碼 -> 每幀插入 SEI -> RTSP / MediaMTX
 # ------------------------------------------------------------------------------------ #
 class _GStreamerStreaming:
@@ -227,9 +360,9 @@ class _GStreamerStreaming:
 
     def __init__(
         self,
-        rtsp_url: str,
-        fps: float = 30,
-        bitrate: str = "2M",
+        server_url: str,
+        server_fps: float = 30,
+        server_bitrate: str = "2M",
     ):
         
         # --- 初始化 GStreamer --- #
@@ -241,13 +374,13 @@ class _GStreamerStreaming:
         self.Gst = Gst
 
         # --- 初始化 RTSP 伺服器與影格率 --- #
-        self.rtsp_url = rtsp_url
-        self.rate = Fraction(str(fps)).limit_denominator(1001)
+        self.server_url = server_url
+        self.rate = Fraction(str(server_fps)).limit_denominator(1001)
 
         # --- 解析 Bitrate 並轉換為 x264enc 使用的 kbps --- #
         match = re.fullmatch(
             r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*",
-            str(bitrate),
+            str(server_bitrate),
         )
 
         if match is None:
@@ -285,7 +418,7 @@ class _GStreamerStreaming:
 
         # 設定 RTSP / MediaMTX 伺服器位址
         pipeline.get_by_name("rtsp").set_property(
-            "location", self.rtsp_url
+            "location", self.server_url
         )
 
         return pipeline
@@ -541,132 +674,9 @@ class _GStreamerStreaming:
 
 
 # ------------------------------------------------------------------------------------ #
-# FFmpeg 推流主程式
-# ------------------------------------------------------------------------------------ #
-class FFmpegVideoOutput:
-    """
-    FFmpeg 影像串流輸出 [管理器]
-
-    功能總覽:
-        • 初始化 FFmpeg 串流參數與發布器
-        • 使用 Queue 管理最新影格
-        • 使用背景執行緒進行影像編碼與推流
-        • 根據影像尺寸自動建立或重啟串流管線
-        • 處理 RTSP 串流異常與自動重新連線
-        • 管理背景執行緒與 FFmpeg 資源釋放
-    """
-
-    def __init__(
-        self, 
-        url: str = "rtsp://127.0.0.1:8554/live/stream", 
-        fps: int = 30, 
-        bitrate: str = "2M"
-    ):
-        
-        # --- 檢查 FPS 參數 --- #
-        if not np.isfinite(fps) or fps <= 0:
-            raise ValueError("fps 必須為有限正數")
-
-        # --------------------------------------------------------------
-        # 初始化串流參數
-        # url     - RTSP / MediaMTX 伺服器位址
-        # fps     - 影像串流影格率
-        # bitrate - H.264 編碼目標位元率
-        # --------------------------------------------------------------
-        self.url = url
-        self.fps = fps
-        self.bitrate = bitrate
-
-        # --------------------------------------------------------------
-        # 初始化串流輸出狀態
-        # queue      - 存放最新影格, 最大容量為 1
-        # stop_event - 用於通知背景執行緒停止運作
-        # --------------------------------------------------------------
-        self.queue = Queue(maxsize=1)
-        self.stop_event = threading.Event()
-
-        # --------------------------------------------------------------
-        # 初始化 FFmpeg 串流發布器
-        # streamer - 負責 H.264 編碼與 RTSP 發布
-        # size     - 記錄目前串流影像尺寸, 用於判斷是否重啟串流
-        # --------------------------------------------------------------
-        self.streamer = _FFmpegStreaming(url, fps, bitrate)
-        self.size = None
-
-        # --- 建立並啟動背景推流執行緒 --- #
-        self.thread = threading.Thread(
-            target=self._run,
-            name="VideoOutput",
-            daemon=True,
-        )
-        self.thread.start()
-
-    # ----------------------------- 接收影像 ----------------------------- #
-    def submit(self, frame: np.ndarray) -> None:
-        if self.stop_event.is_set():
-            raise RuntimeError("VideoOutput 已關閉")
-
-        try:
-            self.queue.get_nowait()
-        except Empty:
-            pass
-
-        try:
-            self.queue.put_nowait(frame.copy())
-        except Full:
-            pass
-
-    # --------------------------- 關閉 FFmpeg -------------------------- #
-    def _close_process(self):
-        self.streamer.stop()
-        self.size = None
-
-    # ----------------------------- 寫入影像 ----------------------------- #
-    def _write(self, frame: np.ndarray):
-        height, width = frame.shape[:2]
-
-        if self.size != (width, height):
-            self.streamer.start(width, height)
-            self.size = (width, height)
-
-        self.streamer.write_frame(frame)
-
-    # ---------------------------- 背景推流執行緒 --------------------------- #
-    def _run(self):
-        try:
-            while not self.stop_event.is_set():
-
-                try:
-                    frame = self.queue.get(timeout=0.1)
-                except Empty:
-                    continue
-
-                if self.stop_event.is_set():
-                    break
-
-                try:
-                    self._write(frame)
-
-                except (OSError, ValueError) as exc:
-                    get_logger("VideoOutput").error(
-                        f"RTSP 輸出失敗, 將重新連線: {exc}"
-                    )
-                    self._close_process()
-                    self.stop_event.wait(1.0)
-
-        finally:
-            self._close_process()
-
-    # --------------------------- 關閉背景推流執行緒 -------------------------- #
-    def close(self):
-        self.stop_event.set()
-        self.thread.join()
-
-
-# ------------------------------------------------------------------------------------ #
 # GStreamer 推流主程式
 # ------------------------------------------------------------------------------------ #
-class GStreamerVideoOutput:
+class GStreamerStreamingOutput:
     """
     影像串流輸出 [管理器]
 
@@ -681,24 +691,14 @@ class GStreamerVideoOutput:
 
     def __init__(
         self, 
-        url: str = "rtsp://127.0.0.1:8554/live/stream", 
-        fps: int = 30, 
-        bitrate: str = "2M"
+        server_url: str = "rtsp://127.0.0.1:8554/live/stream", 
+        server_fps: int = 30, 
+        server_bitrate: str = "2M"
     ):
         
         # --- 檢查 FPS 參數 --- #
-        if not np.isfinite(fps) or fps <= 0:
+        if not np.isfinite(server_fps) or server_fps <= 0:
             raise ValueError("fps 必須為有限正數")
-
-        # --------------------------------------------------------------
-        # 初始化串流參數
-        # url     - RTSP / MediaMTX 伺服器位址
-        # fps     - 影像串流影格率
-        # bitrate - H.264 編碼目標位元率
-        # --------------------------------------------------------------
-        self.url = url
-        self.fps = fps
-        self.bitrate = bitrate
 
         # --------------------------------------------------------------
         # 初始化串流輸出狀態
@@ -713,7 +713,7 @@ class GStreamerVideoOutput:
         # streamer - 負責 H.264 編碼, SEI 插入與 RTSP 發布
         # size     - 記錄目前串流影像尺寸, 用於判斷是否重建管線
         # --------------------------------------------------------------
-        self.streamer = _GStreamerStreaming(url, fps, bitrate)
+        self.streamer = _GStreamerStreaming(server_url, server_fps, server_bitrate)
         self.size = None
 
         # --- 建立並啟動背景推流執行緒 --- #
