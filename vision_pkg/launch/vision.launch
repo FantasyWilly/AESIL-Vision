@@ -2,15 +2,15 @@
 
 <launch>
 
-    <!-- 影像來源與輸出模式 -->
+    <!-- Image Source, Mdoe -->
     <arg name="source" default="v4l2" description="v4l2, rtsp, udp, shm, pi_mipi"/>
     <arg name="mode" default="streaming" description="streaming or tee"/>
 
-    <!-- YAML 設定檔 -->
+    <!-- YAML Setting -->
     <arg name="source_config" default="$(find-pkg-share vision_pkg)/config/source.yaml"/>
     <arg name="mode_config" default="$(find-pkg-share vision_pkg)/config/mode.yaml"/>
 
-    <!-- 載入 Vision Node -->
+    <!-- Include YOLO node launch -->
     <include file="$(find-pkg-share vision_pkg)/launch/node.launch">
         <arg name="source" value="$(var source)"/>
         <arg name="mode" value="$(var mode)"/>

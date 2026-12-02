@@ -82,40 +82,53 @@ source ~/.bashrc
 
     ---
 
-## <div align="center">Live-Stream</div>
+## <div align="center">Streaming or Tee</div>
 
-  ### 影像串流 ( 接收影像 -> MediaMTX )
+  > 方法 1
 
-  - 查看使用說明
-
-    ```bash
-    ros2 run vision_pkg main_streaming -h
-    ros2 run vision_pkg main_streaming --rtsp -h
-    ```
-
-  - 開啟程式
+  - *Step1* 將 vision.launch 複製至 HOME 底下
 
     ```bash
-    ros2 run vision_pkg main_streaming          # 預設 V4L2
-    ros2 run vision_pkg main_streaming --rtsp   # 指定其他影像來源
+    cp ~/<your_path>/vision_pkg/launch/vision.launch ~/ 
     ```
-  ---
 
-## <div align="center">Tee</div>
+  - *Step2* 修改 vision.launch 檔
 
-  ### 影像分流 ( 接收影像 -> SHM )
+    ```xml
+    <arg name="source"  default="v4l2"      description="v4l2, rtsp, udp, shm, pi_mipi"/>
+    <arg name="mode"    default="streaming" description="streaming or tee"/>
+    ```
+    ---
 
-  - 查看使用說明
+  - *Step3* 開啟 launch 檔
 
     ```bash
-    ros2 run vision_pkg main_tee -h
-    ros2 run vision_pkg main_tee --rtsp -h
+    ros2 launch vision.launch
     ```
+    ---
 
-  - 開啟程式
+  > 方法 2
+
+  - *範例 A* 
 
     ```bash
-    ros2 run vision_pkg main_tee                # 預設 V4L2 
-    ros2 run vision_pkg main_tee --rtsp         # 指定其他影像來源
+    ros2 launch vision_pkg vision.launch \
+      source:=pi_mipi \
+      mode:=tee \
     ```
+
+  - *範例 B*
+
+    ```bash
+    ros2 launch vision_pkg vision.launch \
+      source:=rtsp \
+      source_config:=/<your_path>/source.yaml
+    ```
+    ---
+
+  > 查看可修改參數
+
+  ```bash
+  ros2 launch vision_pkg vision.launch --show-args
+  ```
   ---
