@@ -60,33 +60,50 @@ class RecordingConfig:
     recoding_fps: int = 30
     max_minutes: int = 30
 
-    # ------------------------- 讀取 ROS 2 錄影參數 ------------------------- #
+    # ----------------------------- 驗證參數 ----------------------------- #
     def validate(self) -> None:
+
         if type(self.recoding_enable) is not bool:
             raise ValueError("recoding_enable 必須為布林值")
+        
         self.directory = self.directory.strip()
         if not self.directory:
             raise ValueError("directory 不可為空")
+        
         for name in ("recoding_fps", "max_minutes"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} 必須為有限正數")
+            
         if self.recoding_fps * self.max_minutes * 60 < 1:
             raise ValueError("錄影上限至少需容納一幀")
 
+    # -------------------------- 讀取 ROS2 參數 -------------------------- #
     @classmethod
     def from_node(cls, node: Node) -> "RecordingConfig":
+
+        # --- 宣告並讀取 ROS2 參數 --- #
         defaults = cls()
         values = {}
+
         for item in fields(cls):
             node.declare_parameter(item.name, getattr(defaults, item.name))
             values[item.name] = node.get_parameter(item.name).value
+
+        # --- 建立並驗證設定物件 --- #
         config = cls(**values)
         config.validate()
+
+        # --- 輸出參數設定資訊 --- #
         log = node.get_logger().info
+
         log(f"[{cls.__name__}]")
+
         for item in fields(config):
             log(f"[Param] {item.name:<22}: {getattr(config, item.name)}")
+
+        log("-------------------------------------------------------------------------")
+
         return config
 
 
