@@ -4,9 +4,8 @@
 
 - [依賴項 (Dependencies)](#dependencies)
 - [程式下載 (Downloads)](#downloads)
-- [影像串流伺服器 (Stream Service)](#stream-service)
-- [影像串流 (Live Stream)](#live-stream)
-- [影像分流 (Tee)](#tee)
+- [影像串流伺服器 (Stream Server)](#stream-server)
+- [影像串流與分流 (Streaming or Tee)](#streaming-or-tee)
 
 ## <div align="center">Dependencies</div>
 
@@ -60,7 +59,7 @@ source ~/.bashrc
 ```
 ---
 
-## <div align="center">Stream-Service</div>
+## <div align="center">Stream-Server</div>
 
   ### [ 影像串流 ] - Mediamtx
 
@@ -70,14 +69,25 @@ source ~/.bashrc
   - Linux
 
     ```bash
-    cd <your_mediamtx_dir>
+    # 建立資料夾
+    mkdir -p ~/mediamtx
+
+    # 下載 MediaMTX (範例)
+    wget https://github.com/bluenviron/mediamtx/releases/download/v1.21.3/mediamtx_v1.21.3_linux_arm64.tar.gz
+
+    # 解壓縮 (範例)
+    tar -xzvf mediamtx_v1.21.3_linux_arm64.tar.gz -C ~/mediam
+    ```
+
+    ```bash
+    cd ~/mediamtx
     ./mediamtx
     ```
 
   - Windows
 
     ```bash
-    直接點 .exe 執行檔即可
+    下載完直接點 .exe 執行檔
     ```
 
     ---
