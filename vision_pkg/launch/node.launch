@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <launch>
 
-    <!-- Image Source, Mdoe -->
+    <!-- Image Source, Mode -->
     <arg name="source" default="v4l2" description="v4l2, rtsp, udp, shm, pi_mipi"/>
-    <arg name="mode" default="streaming" description="streaming or tee"/>
+    <arg name="mode" default="streaming" description="streaming, tee, ros"/>
 
     <!-- YAML Setting -->
     <arg name="source_config" default="$(find-pkg-share vision_pkg)/config/source.yaml"/>

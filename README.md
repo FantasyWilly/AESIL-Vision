@@ -5,7 +5,7 @@
 - [依賴項 (Dependencies)](#dependencies)
 - [程式下載 (Downloads)](#downloads)
 - [影像串流伺服器 (Stream Server)](#stream-server)
-- [影像串流與分流 (Streaming or Tee)](#streaming-or-tee)
+- [影像串流與分流 (Streaming or Tee or ROS)](#streaming-or-tee-or-ros)
 
 ## <div align="center">Dependencies</div>
 
@@ -92,7 +92,7 @@ source ~/.bashrc
 
     ---
 
-## <div align="center">Streaming or Tee</div>
+## <div align="center">Streaming or Tee or ROS</div>
 
   > 方法 1
 
@@ -106,7 +106,7 @@ source ~/.bashrc
 
     ```xml
     <arg name="source"  default="v4l2"      description="v4l2, rtsp, udp, shm, pi_mipi"/>
-    <arg name="mode"    default="streaming" description="streaming or tee"/>
+    <arg name="mode"    default="streaming" description="streaming or tee or ros"/>
     ```
     ---
 

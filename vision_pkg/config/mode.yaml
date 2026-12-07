@@ -12,3 +12,7 @@
       - "/tmp/video_streaming.sock"
 
     shm_size: 67108864
+
+    # --- ROS2 Image --- #
+    image_topic: "/raw/image"
+    frame_id: "camera_optical_frame"

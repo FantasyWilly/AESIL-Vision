@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
     • 管理 ROS2 影像來源與輸出模式
     • 透過 ROS2 參數載入 FrameBuffer 與輸出設定
     • 透過 FrameBufferFactory 建立指定的影像來源
-    • 支援 Streaming 與 Tee 兩種影像輸出模式
+    • 支援 Streaming、Tee 與 ROS 三種影像輸出模式
     • 驗證影像來源與輸出模式的相容性
     • 支援 MediaMTX RTSP 串流發布
     • 支援 GStreamer SHM 多路影像分流
@@ -55,6 +55,7 @@ class VisionNode(Node):
     支援輸出模式:
         • streaming - MediaMTX RTSP 串流發布
         • tee       - GStreamer SHM 多路影像分流
+        • ros       - ROS2 原始影像發布
     """
 
     # ---------------------------- 初始化節點 ---------------------------- #
@@ -72,12 +73,12 @@ class VisionNode(Node):
         self.mode = self.get_parameter("mode").value
 
         # --- 驗證輸出模式 --- #
-        if self.mode not in ("streaming", "tee"):
+        if self.mode not in ("streaming", "tee", "ros"):
             raise ValueError(f"不支援的模式: {self.mode}")
 
         # --- 驗證影像來源與輸出模式的相容性 --- #
         if self.source_type == "shm" and self.mode == "tee":
-            raise ValueError("目前 SHM 來源僅支援 streaming 模式")
+            raise ValueError("SHM 來源不支援 tee 模式, 請使用 streaming 或 ros")
 
         # --- 取得 FrameBuffer Config 類別 --- #
         config_cls = FrameBufferFactory.get_config(self.source_type)
@@ -98,11 +99,13 @@ class VisionNode(Node):
             • tee       - 將影像分流至多個 SHM Socket
         """
 
-        # --- 選擇 Streaming 或 Tee 模式 --- #
+        # --- 選擇影像輸出模式 --- #
         if self.mode == "streaming":
             self._run_streaming()
-        else:
+        elif self.mode == "tee":
             self._run_tee()
+        else:
+            self._run_ros()
 
     # ---------------------------- MediaMTX 串流模式 ---------------------------- #
     def _run_streaming(self) -> None:
@@ -183,6 +186,23 @@ class VisionNode(Node):
             paths=paths,
             shm_size=size,
             keep_running=rclpy.ok,
+        )
+
+    # ---------------------------- ROS2 影像發布模式 ---------------------------- #
+    def _run_ros(self) -> None:
+        from vision_pkg.ros._framebuffer_ros import run_ros
+
+        # --- 讀取 ROS2 影像輸出參數 --- #
+        self.declare_parameter("image_topic", "/raw/image")
+        self.declare_parameter("frame_id", "camera_optical_frame")
+
+        run_ros(
+            self,
+            lambda: FrameBufferFactory.create(
+                self.source_type, **self.source_options,
+            ),
+            image_topic=self.get_parameter("image_topic").value,
+            frame_id=self.get_parameter("frame_id").value,
         )
 
 
