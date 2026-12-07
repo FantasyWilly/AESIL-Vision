@@ -47,7 +47,7 @@ sudo apt install -y \
 *Step1* - 下載至 ROS2 的工作空間
 ```bash
 cd ~/<your_workspace>/src
-git clone https://github.com/FantasyWilly/AESIL-VisionCore.git
+git clone https://github.com/FantasyWilly/AESIL-Vision.git
 ```
 ---
 
