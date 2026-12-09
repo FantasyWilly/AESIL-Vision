@@ -10,8 +10,8 @@ SPDX-License-Identifier: Apache-2.0
 功能總覽:
     • 管理 GStreamer SHM 分流輸出參數
     • 支援透過 ROS2 參數載入 SHM 輸出設定
-    • 驗證 SHM 輸出路徑、影像尺寸與共享記憶體容量
-    • 建立 GStreamer appsrc、tee 與多個 shmsink 輸出管線
+    • 驗證 SHM 輸出路徑, 影像尺寸與共享記憶體容量
+    • 建立 GStreamer appsrc, tee 與多個 shmsink 輸出管線
     • 接收 BGR 影格並分流至多個 Socket
     • 使用獨立 Queue 避免各輸出分支累積過時影格
     • 監控 GStreamer 管線狀態並釋放相關資源
@@ -103,7 +103,7 @@ def validate_shm_outputs(
     shm_size: int,
 ) -> list[str]:
     """
-    驗證 SHM 輸出路徑、影像尺寸與共享記憶體容量
+    驗證 SHM 輸出路徑, 影像尺寸與共享記憶體容量
 
     args:
         paths    - SHM 輸出 Socket 路徑列表

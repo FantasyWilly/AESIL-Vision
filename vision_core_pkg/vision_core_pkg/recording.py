@@ -220,10 +220,10 @@ class Recording:
         )
 
         if not self._writer.isOpened():
-            raise RuntimeError(f"無法建立 MP4 錄影：{self.path}")
+            raise RuntimeError(f"無法建立 MP4 錄影: {self.path}")
 
         self._size = size
-        logging.getLogger(__name__).info("錄影檔案：%s", self.path)
+        logging.getLogger(__name__).info("錄影檔案: %s", self.path)
 
     # -------------------------- 寫入影格與上限檢查 -------------------------- #
     def _write_limited(self, frame) -> bool:
@@ -293,7 +293,7 @@ class Recording:
         except Exception as exc:
             self.error = exc
             logging.getLogger(__name__).error(
-                "錄影已停止，串流不受影響：%s", exc
+                "錄影已停止, 串流不受影響: %s", exc
             )
 
         finally:
@@ -310,7 +310,7 @@ class Recording:
                         break
 
                 logging.getLogger(__name__).warning(
-                    "已達錄影上限 %g 分鐘，停止錄影並封存檔案",
+                    "已達錄影上限 %g 分鐘, 停止錄影並封存檔案",
                     self.max_minutes,
                 )
 
@@ -325,6 +325,6 @@ class Recording:
             )
         elif self.dropped_frames:
             logging.getLogger(__name__).warning(
-                "錄影佇列丟棄 %d 幀，缺少畫面以重複上一幀補足時間軸",
+                "錄影佇列丟棄 %d 幀, 缺少畫面以重複上一幀補足時間軸",
                 self.dropped_frames,
             )

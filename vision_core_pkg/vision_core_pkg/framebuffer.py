@@ -81,7 +81,7 @@ class _GStreamerCapture:
         if message is not None:
             if message.type == self.Gst.MessageType.ERROR:
                 error, debug = message.parse_error()
-                raise RuntimeError(f"GStreamer 接收失敗：{error}; {debug}")
+                raise RuntimeError(f"GStreamer 接收失敗: {error}; {debug}")
             raise RuntimeError("GStreamer 影像來源結束")
         if sample is None:
             return False, None
@@ -90,7 +90,7 @@ class _GStreamerCapture:
             raise RuntimeError("GStreamer appsink 必須輸出 BGR")
         buffer = sample.get_buffer()
         data = buffer.extract_dup(0, buffer.get_size())
-        # 使用實際 stride，去除列尾對齊；複製後可安全釋放 Gst sample。
+        # 使用實際 stride, 去除列尾對齊 複製後可安全釋放 Gst sample
         frame = np.ndarray(
             (info.height, info.width, 3), dtype=np.uint8, buffer=data,
             offset=info.offset[0], strides=(info.stride[0], 3, 1),
@@ -225,7 +225,7 @@ class BaseFrameBuffer:
                 if not ok:
                     self._stop.wait(0.01)
                     continue
-                # 本接收端完成讀取／解碼的系統時間，不是上游拍攝時間。
+                # 本接收端完成讀取／解碼的系統時間, 不是上游拍攝時間
                 received_ns = time.time_ns()
                 if frame.ndim != 3 or frame.shape[2] != 3:
                     raise RuntimeError("接收影像必須為三通道 BGR")
@@ -566,7 +566,7 @@ class PiMIPIFrameBuffer(BaseFrameBuffer):
     接收 Pi MIPI 相機 -> 輸出 BGR (Picamera2 RGB888 的陣列排列)
 
     args:
-        • camera_num      - 相機編號，預設 0
+        • camera_num      - 相機編號, 預設 0
         • src_width       - 期望輸出寬度
         • src_height      - 期望輸出高度
         • src_fps         - 可選的相機影格率

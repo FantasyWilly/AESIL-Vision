@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
     • 管理 ROS2 影像來源與輸出模式
     • 透過 ROS2 參數載入 FrameBuffer 與輸出設定
     • 透過 FrameBufferFactory 建立指定的影像來源
-    • 支援 Streaming、Tee 與 ROS 三種影像輸出模式
+    • 支援 Streaming, Tee 與 ROS 三種影像輸出模式
     • 驗證影像來源與輸出模式的相容性
     • 支援 MediaMTX RTSP 串流發布
     • 支援 GStreamer SHM 多路影像分流
@@ -114,7 +114,7 @@ class VisionNode(Node):
 
         功能總覽:
             • 載入 ROS2 串流輸出參數
-            • 驗證 RTSP 發布網址、影格率與編碼位元率
+            • 驗證 RTSP 發布網址, 影格率與編碼位元率
             • 避免 RTSP 輸入與輸出網址相同
             • 透過 FrameBufferFactory 建立影像來源
             • 透過共用串流模組持續發布最新影格
