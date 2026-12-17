@@ -31,7 +31,7 @@ from rclpy.node import Node
 
 # 專案模組
 from vision_core_pkg.framebuffer_factory import FrameBufferFactory
-from vision_core_pkg.streaming import StreamingConfig
+from vision_core_pkg.streaming import StreamingConfig, GStreamerInit
 from vision_core_pkg.tee import TeeConfig
 
 from vision_pkg.streaming._framebuffer_streaming import run_streaming
@@ -119,6 +119,9 @@ class VisionNode(Node):
             • 透過 FrameBufferFactory 建立影像來源
             • 透過共用串流模組持續發布最新影格
         """
+
+        # --- 初始化 GStreamer --- #
+        GStreamerInit.check_gstreamer()
 
         # --- 讀取串流輸出參數 --- #
         cfg = StreamingConfig.from_node(self)
