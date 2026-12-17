@@ -660,6 +660,26 @@ class PiMIPIFrameBuffer(BaseFrameBuffer):
                 self.release()
                 raise
 
+    # ---------------------------- 選擇感測器裁切模式 ---------------------------- #
+    @staticmethod
+    def _select_sensor_mode(modes, size, fps):
+        width, height = size
+
+        def rank(mode):
+            _, _, crop_w, crop_h = mode["crop_limits"]
+            visible_width = min(crop_w * height, crop_h * width)
+            w, h = mode["size"]
+            return (
+                visible_width,
+                min(mode["fps"], fps),
+                min(w / width, h / height, 1.0),
+                -w * h,
+                mode["bit_depth"],
+            )
+
+        required = {"crop_limits", "size", "fps", "bit_depth"}
+        candidates = (m for m in modes if required.issubset(m))
+        return max(candidates, key=rank, default=None)
 
     # ---------------------------- 啟動 Pi MIPI 相機 ---------------------------- #
     def _pi_mipi_start(
@@ -677,12 +697,31 @@ class PiMIPIFrameBuffer(BaseFrameBuffer):
         # --- 開啟 Pi MIPI 相機 --- #
         self._picam2 = Picamera2(camera_num)
 
+        # --- 在啟動串流前列舉模式, 避免自動選到只讀取感測器中央的模式, 導致視野縮小--- #
+        sensor = {}
+        try:
+            modes = self._picam2.sensor_modes
+        except (KeyError, RuntimeError, ValueError) as exc:
+            print(f"[WARNING] 無法列舉感測器模式，使用預設模式 {exc}", flush=True)
+            modes = []
+        mode = self._select_sensor_mode(modes, self._size, src_fps)
+        if mode is not None:
+            sensor = {"output_size": mode["size"], "bit_depth": mode["bit_depth"]}
+            print(
+                f"[INFO] Pi-MIPI 選用 {sensor}, crop_limits={mode['crop_limits']}, "
+                f"最高 {mode['fps']} fps",
+                flush=True,
+            )
+            if mode["fps"] < src_fps:
+                print(f"[WARNING] 最大水平視野模式無法達到 {src_fps} fps", flush=True)
+
         # --- 設定影像輸出格式 --- #
         config = self._picam2.create_video_configuration(
             main={
                 "size": self._size,
                 "format": "RGB888",
             },
+            sensor=sensor,
             queue=False,
         )
         self._picam2.configure(config)
@@ -731,7 +770,6 @@ class PiMIPIFrameBuffer(BaseFrameBuffer):
             self._queue.put_nowait(sample)
         except Full:
             pass
-
 
     # ------------------------- 處理影像 & 紀錄影像格時間------------------------ #
     def _on_frame(self, request) -> None:

@@ -345,6 +345,57 @@ class FFmpegVideoOutput:
 # ------------------------------------------------------------------------------------ #
 # GStreamer H.264 編碼 -> 每幀插入 SEI -> RTSP / MediaMTX
 # ------------------------------------------------------------------------------------ #
+class GStreamerInit:
+    """
+    GStreamer 初始化器
+
+    功能總覽:
+        • 檢查 GStreamer 是否已安裝
+        • 檢查 GStreamer 是否支援 H.264 編碼與 RTSP 發布
+        • 提供 GStreamer 版本資訊
+    """
+
+    @staticmethod
+    def check_gstreamer() -> None:
+        """
+        檢查 GStreamer 是否已安裝與支援 H.264 編碼與 RTSP 發布
+
+        Raises:
+            RuntimeError: 若 GStreamer 未安裝或缺少必要插件
+        """
+        try:
+            import gi
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+        except Exception as e:
+            raise RuntimeError(
+                "GStreamer 未安裝或無法初始化, 請確認系統已安裝 gstreamer 及相關插件"
+            ) from e
+
+        # 檢查 H.264 編碼器與 RTSP 插件是否可用
+        if not Gst.ElementFactory.find("x264enc"):
+            raise RuntimeError("GStreamer 缺少 x264enc 插件, 無法進行 H.264 編碼")
+        if not Gst.ElementFactory.find("rtspclientsink"):
+            raise RuntimeError("GStreamer 缺少 rtspclientsink 插件, 無法進行 RTSP 發布")
+
+    @staticmethod
+    def get_gstreamer_version() -> str:
+        """
+        取得 GStreamer 版本資訊
+
+        Returns:
+            str: GStreamer 版本字串 (例如 '1.18.4')
+        """
+        import gi
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+        return Gst.version_string()
+
+
+# ------------------------------------------------------------------------------------ #
+# GStreamer H.264 編碼 -> 每幀插入 SEI -> RTSP / MediaMTX
+# ------------------------------------------------------------------------------------ #
 class _GStreamerStreaming:
     """
     GStreamer 影像串流 [發布器]
